@@ -49,6 +49,7 @@ Start it now with `qs -p /path/to/tabriel -d`, or log in again.
 | Alt+` / Alt+Shift+` | The same, only the focused application's windows |
 | Release Alt, Enter, Space, click | Focus the selected window |
 | Arrows | Step while open |
+| Alt+Q | Close the selected window; the overlay stays open |
 | Escape | Cancel |
 
 A quick tap of Alt+Tab jumps straight to the previous window. Pressing Alt+` while the

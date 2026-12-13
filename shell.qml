@@ -62,6 +62,7 @@ ShellRoot {
     property var appScope: null
     property bool hold: false       // opened by a held Alt: releasing it commits
     property double holdCommitAt: 0 // when a held overlay last committed (ms)
+    property double closeAt: 0      // when Q last closed a window (ms)
     property string outputName: ""  // output to show the overlay on
     // Optional native helper (see plugin/). Without it a quick tap can leave
     // the overlay open, because Alt may be released before we get the keyboard.
@@ -238,6 +239,31 @@ ShellRoot {
             focusTimer.targetId = target.id;
             focusTimer.restart();
         }
+    }
+
+    // Ask the selected window to close and drop its card at once, so what
+    // Enter or releasing Alt will focus is the same whether or not the window
+    // has gone yet. An application that asks to save first keeps its window;
+    // it is listed again the next time the overlay opens.
+    function closeSelected() {
+        const target = entries[index];
+        if (!open || !target)
+            return;
+        // The next card slides under the selection, so a double tap or a
+        // bouncing key would otherwise close a window nobody chose.
+        const now = Date.now();
+        if (now - closeAt < 300)
+            return;
+        closeAt = now;
+        if (windowsById[target.id])
+            Quickshell.execDetached(["umbriel", "msg", "window-close", target.id]);
+        const rest = entries.filter(w => w.id !== target.id);
+        if (rest.length === 0) {
+            cancel();
+            return;
+        }
+        entries = rest;
+        index = Math.min(index, rest.length - 1);
     }
 
     // Umbriel's window ids are the ext-foreign-toplevel identifiers grim -T
@@ -461,6 +487,17 @@ ShellRoot {
                 case Qt.Key_Enter:
                 case Qt.Key_Space:
                     root.commit();
+                    break;
+                case Qt.Key_Q:
+                    // Only with Alt down: the overlay can be open without
+                    // the user meaning to type into it, and a stray "q"
+                    // must not close a window.
+                    if (!(event.modifiers & Qt.AltModifier))
+                        return;
+                    // Not on key repeat: holding Q must not close one
+                    // window after another.
+                    if (!event.isAutoRepeat)
+                        root.closeSelected();
                     break;
                 case Qt.Key_Escape:
                     root.cancel();
