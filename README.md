@@ -49,11 +49,13 @@ Start it now with `qs -p /path/to/tabriel -d`, or log in again.
 | Alt+` / Alt+Shift+` | The same, only the focused application's windows |
 | Release Alt, Enter, Space, click | Focus the selected window |
 | Arrows | Step while open |
+| Home / End | Select the first / last window |
 | Alt+Q | Close the selected window; the overlay stays open |
 | Escape | Cancel |
 
-A quick tap of Alt+Tab jumps straight to the previous window. Pressing Alt+` while the
-overlay is open narrows it to the selected window's application; Alt+Tab widens it back.
+A quick tap of Alt+Tab jumps straight to the previous window, without showing the
+overlay. Pressing Alt+` while the overlay is open narrows it to the selected window's
+application; Alt+Tab widens it back. A window asking for attention is outlined in red.
 
 ## IPC
 
@@ -72,6 +74,11 @@ Everything goes through `qs -p /path/to/tabriel ipc call switcher <function>`:
 
 - **Window order:** Umbriel does not expose focus history, so tabriel stays running and
   builds it from `umbriel subscribe windows`. The order starts empty at each login.
+  A window focused some other way moves to the front only after holding focus for
+  750 ms, so windows you pass through on the way elsewhere do not reorder the list.
+- **Quick taps:** the overlay stays invisible for its first 150 ms, and a second step
+  shows it at once. Both delays are `debounceMs` and `openDelayMs` at the top of
+  `shell.qml`; 0 turns either off.
 - **Thumbnails:** stills taken with `grim -T <window id>`. Each window is captured when
   it appears and when it loses focus, so the overlay opens with thumbnails in place, and
   all of them are refreshed on open. They are not live.

@@ -27,6 +27,8 @@ ShellRoot {
     readonly property color accentColor: "#b5c4ff"
     readonly property color textColor: "#e4e1e9"
     readonly property color dimTextColor: "#a09da8"
+    // Highlight for a window that is asking for attention.
+    readonly property color urgentColor: "#ffb4ab"
     readonly property int cardWidth: 250
     readonly property int cardHeight: 292
     readonly property int thumbHeight: 230
@@ -35,12 +37,25 @@ ShellRoot {
     // grim scale factor for thumbnails, relative to the window's logical size.
     readonly property real thumbScale: 0.3
 
+    // ---- behaviour --------------------------------------------------------
+    // How long a window must hold focus before it moves to the front of the
+    // recent order, so windows merely passed through do not reorder it.
+    // 0 moves it at once.
+    readonly property int debounceMs: 750
+    // How long an overlay opened by a held Alt stays invisible, so a quick tap
+    // switches windows without flashing it. 0 shows it at once.
+    readonly property int openDelayMs: 150
+
     // ---- state ------------------------------------------------------------
     property var windowsById: ({})  // latest snapshot, id -> window object
     property var mru: []            // window ids, most recently active first
     property var entries: []        // window objects shown; frozen while open
     property int index: 0
     property bool open: false
+    // Whether the open overlay is drawn yet. It is mapped, invisible, from the
+    // moment it opens: only a surface with the keyboard hears Alt come up.
+    property bool shown: false
+    property string pendingId: ""   // focused window waiting out debounceMs
     // Window thumbnails: JPEGs captured by grim into thumbDir. thumbRevs maps a
     // window id to a counter that changes whenever its file is rewritten.
     // Empty, and thumbnails off, without a private runtime directory: window
@@ -67,6 +82,15 @@ ShellRoot {
     // Optional native helper (see plugin/). Without it a quick tap can leave
     // the overlay open, because Alt may be released before we get the keyboard.
     property var modifierState: null
+
+    onOpenChanged: {
+        if (open && hold && openDelayMs > 0) {
+            openDelay.restart();
+        } else {
+            openDelay.stop();
+            shown = open;
+        }
+    }
 
     Component.onCompleted: {
         try {
@@ -114,14 +138,23 @@ ShellRoot {
             if (!known[w.id])
                 next.push(w.id);
         }
-        // Nothing is active while the overlay holds the keyboard; keep order.
-        if (activeId !== "" && next[0] !== activeId) {
-            next.splice(next.indexOf(activeId), 1);
-            next.unshift(activeId);
-        }
-
         windowsById = byId;
         mru = next;
+        // The focused window moves to the front only once it has held focus
+        // for debounceMs. Focus going to no window at all (a launcher taking
+        // the keyboard, an empty workspace) ends the wait early: the window
+        // being left is where the user was, not one passed through.
+        if (activeId === "" || next[0] === activeId) {
+            if (activeId === "" && pendingId !== "")
+                promote(pendingId);
+            pendingId = "";
+            focusDebounce.stop();
+        } else if (debounceMs <= 0) {
+            promote(activeId);
+        } else if (pendingId !== activeId) {
+            pendingId = activeId;
+            focusDebounce.restart();
+        }
         if (!open)
             root.activeId = activeId;
         else
@@ -141,6 +174,17 @@ ShellRoot {
                 break;
             }
         }
+    }
+
+    // Move a window to the front of the recent order.
+    function promote(id) {
+        const at = mru.indexOf(id);
+        if (at <= 0)
+            return;
+        const next = mru.slice();
+        next.splice(at, 1);
+        next.unshift(id);
+        mru = next;
     }
 
     // Windows in MRU order; all of them when appId is null.
@@ -177,6 +221,12 @@ ShellRoot {
             // came up can arrive after the commit. Do not let it reopen us.
             if (held && Date.now() - holdCommitAt < 60)
                 return;
+            // Switching away from a window counts as having used it, however
+            // briefly it was focused.
+            pendingId = "";
+            focusDebounce.stop();
+            if (activeId !== "")
+                promote(activeId);
             const front = windowsById[mru[0]];
             const appId = scope === "app" && front ? front.app_id : null;
             const list = listFor(appId);
@@ -198,6 +248,8 @@ ShellRoot {
             return;
         }
 
+        // A second step means the user is browsing, not tapping.
+        reveal();
         if (scope !== "")
             hold = held;
 
@@ -222,6 +274,20 @@ ShellRoot {
         index = (index + direction + n) % n;
     }
 
+    // Home and End.
+    function jump(to) {
+        if (!open || entries.length === 0)
+            return;
+        reveal();
+        index = Math.max(0, Math.min(to, entries.length - 1));
+    }
+
+    // Draw the open overlay now instead of waiting out openDelayMs.
+    function reveal() {
+        openDelay.stop();
+        shown = open;
+    }
+
     function cancel() {
         open = false;
     }
@@ -234,6 +300,9 @@ ShellRoot {
             holdCommitAt = Date.now();
         open = false;
         if (target && windowsById[target.id]) {
+            // A window chosen here is in use at once; debounceMs is for focus
+            // changes made elsewhere.
+            promote(target.id);
             // Focus after the overlay is gone: closing an exclusive layer makes
             // the compositor restore the old focus, which would undo ours.
             focusTimer.targetId = target.id;
@@ -247,7 +316,7 @@ ShellRoot {
     // it is listed again the next time the overlay opens.
     function closeSelected() {
         const target = entries[index];
-        if (!open || !target)
+        if (!open || !shown || !target)
             return;
         // The next card slides under the selection, so a double tap or a
         // bouncing key would otherwise close a window nobody chose.
@@ -313,6 +382,21 @@ ShellRoot {
         id: altCheck
         interval: 20
         onTriggered: root.checkAlt()
+    }
+
+    Timer {
+        id: focusDebounce
+        interval: root.debounceMs
+        onTriggered: {
+            root.promote(root.pendingId);
+            root.pendingId = "";
+        }
+    }
+
+    Timer {
+        id: openDelay
+        interval: root.openDelayMs
+        onTriggered: root.shown = root.open
     }
 
     Timer {
@@ -384,6 +468,7 @@ ShellRoot {
         function state(): string {
             return JSON.stringify({
                 open: root.open,
+                shown: root.shown,
                 index: root.index,
                 mru: root.mru.map(id => {
                     const w = root.windowsById[id];
@@ -466,6 +551,7 @@ ShellRoot {
             color: root.surfaceColor
             border.width: 1
             border.color: root.outlineColor
+            opacity: root.shown ? 1 : 0
 
             focus: true
             onActiveFocusChanged: if (activeFocus) altCheck.restart()
@@ -482,6 +568,12 @@ ShellRoot {
                 case Qt.Key_Right:
                 case Qt.Key_Down:
                     root.step(1, root.hold, "");
+                    break;
+                case Qt.Key_Home:
+                    root.jump(0);
+                    break;
+                case Qt.Key_End:
+                    root.jump(root.entries.length - 1);
                     break;
                 case Qt.Key_Return:
                 case Qt.Key_Enter:
@@ -531,13 +623,19 @@ ShellRoot {
                         required property var modelData
                         required property int index
                         readonly property bool selected: index === root.index
+                        // Read live: entries is the snapshot from opening.
+                        readonly property bool urgent: {
+                            const w = root.windowsById[modelData.id];
+                            return !!(w && w.urgent);
+                        }
+                        readonly property color tint: urgent ? root.urgentColor : root.accentColor
 
                         width: box.cardW
                         height: box.cardH
                         radius: 12
-                        color: selected ? Qt.alpha(root.accentColor, 0.18) : "transparent"
-                        border.width: selected ? 2 : 0
-                        border.color: root.accentColor
+                        color: selected ? Qt.alpha(tint, 0.18) : urgent ? Qt.alpha(tint, 0.08) : "transparent"
+                        border.width: selected ? 2 : urgent ? 1 : 0
+                        border.color: selected ? tint : Qt.alpha(tint, 0.5)
 
                         Item {
                             id: thumbArea
@@ -589,6 +687,7 @@ ShellRoot {
 
                         MouseArea {
                             anchors.fill: parent
+                            enabled: root.shown
                             onClicked: {
                                 root.index = card.index;
                                 root.commit();

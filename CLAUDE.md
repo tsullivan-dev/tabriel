@@ -41,7 +41,9 @@ A running instance reloads `shell.qml` when it is saved, but a second save that 
 ## State model in `shell.qml`
 
 - **MRU order** is built locally in `ingest()` from each `windows` snapshot, because Umbriel does not expose focus history. A window's `active` field is the one real keyboard focus; `focused` is per-workspace and must not be used for this.
-- **While the overlay is open** it holds exclusive keyboard focus, so no window is `active`: `activeId` is not updated and the MRU order is kept. `entries` is frozen at open and only pruned (`pruneEntries`) when a window closes.
+- **Promotion to the front is debounced** (`debounceMs`, `pendingId`, `focusDebounce`): a focus change made outside tabriel reorders the list only after the window has held focus that long. Three cases skip the wait and call `promote()` directly: the active window when the overlay opens, the target in `commit()`, and the pending window when focus goes to no window at all (a launcher's keyboard grab, an empty workspace). Without those, quick repeated taps would not toggle between two windows. So `mru[0]` is not always the focused window; use `activeId` for that.
+- **`open` vs. `shown`:** in hold mode the overlay is mapped at once but drawn (`shown`, the box's opacity) only after `openDelayMs`, so a quick tap does not flash it. It must be mapped from the start: only a surface with keyboard focus hears Alt come up. Anything that acts on what the user sees (Alt+Q, clicks) checks `shown`; a second step, Home or End calls `reveal()`.
+- **While the overlay is open** it holds exclusive keyboard focus, so no window is `active`: `activeId` is not updated and the MRU order is kept. `entries` is frozen at open; cards are only removed, by `pruneEntries` when a window closes and by `closeSelected` at once on Alt+Q.
 - **`appScope`** is `null` for "all windows", never `""`, because some windows really report an empty app id.
 - **Hold mode vs. `pick`:** `hold` is true when opened by a held-Alt bind, and only then does releasing Alt commit.
 - **Detecting the Alt release** has three paths, all needed:
