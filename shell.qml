@@ -43,14 +43,26 @@ ShellRoot {
     property bool open: false
     // Window thumbnails: JPEGs captured by grim into thumbDir. thumbRevs maps a
     // window id to a counter that changes whenever its file is rewritten.
-    readonly property string thumbDir: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/tabriel"
+    // Empty, and thumbnails off, without a private runtime directory: window
+    // contents do not belong in a shared /tmp.
+    readonly property string thumbDir: {
+        const runtime = Quickshell.env("XDG_RUNTIME_DIR");
+        return runtime ? runtime + "/tabriel" : "";
+    }
     property var thumbRevs: ({})
     property int thumbSerial: 0
     property var thumbQueue: []      // ids waiting for the running capture to end
     property var thumbTried: ({})    // ids we have attempted at least once
     property string lastActiveId: ""
-    property string appScope: ""   // app id the open list is limited to, or ""
+    // The window with keyboard focus, or "" when none has it (empty workspace).
+    // Not updated while the overlay is open, since it takes the focus itself.
+    property string activeId: ""
+    // App id the open list is limited to, or null for every window. Not "":
+    // some windows really do report an empty app id.
+    property var appScope: null
     property bool hold: false       // opened by a held Alt: releasing it commits
+    property double holdCommitAt: 0 // when a held overlay last committed (ms)
+    property string outputName: ""  // output to show the overlay on
     // Optional native helper (see plugin/). Without it a quick tap can leave
     // the overlay open, because Alt may be released before we get the keyboard.
     property var modifierState: null
@@ -69,7 +81,6 @@ ShellRoot {
         if (open && hold && modifierState && box.activeFocus && !modifierState.altHeld())
             commit();
     }
-    property string outputName: ""  // output to show the overlay on
 
     function ingest(line) {
         let msg;
@@ -110,6 +121,10 @@ ShellRoot {
 
         windowsById = byId;
         mru = next;
+        if (!open)
+            root.activeId = activeId;
+        else
+            pruneEntries();
 
         // Keep thumbnails warm so the overlay never opens on bare icons: grab
         // a window as it loses focus (its last-seen state), and any window not
@@ -127,22 +142,42 @@ ShellRoot {
         }
     }
 
-    // Windows in MRU order; with appId set, only that application's.
+    // Windows in MRU order; all of them when appId is null.
     function listFor(appId) {
         const list = [];
         for (const id of mru) {
             const w = windowsById[id];
-            if (w && (appId === "" || w.app_id === appId))
+            if (w && (appId === null || w.app_id === appId))
                 list.push(w);
         }
         return list;
     }
 
-    // scope: "all", or "app" for only the focused application's windows.
+    // Drop cards whose window closed while the overlay is open.
+    function pruneEntries() {
+        const alive = entries.filter(w => windowsById[w.id]);
+        if (alive.length === entries.length)
+            return;
+        if (alive.length === 0) {
+            cancel();
+            return;
+        }
+        const selected = entries[index];
+        const at = selected ? alive.findIndex(w => w.id === selected.id) : -1;
+        entries = alive;
+        index = at >= 0 ? at : Math.min(index, alive.length - 1);
+    }
+
+    // scope: "all", "app" for only the focused application's windows, or ""
+    // to keep the open overlay's scope (keys pressed inside it).
     function step(direction, held, scope) {
         if (!open) {
-            const focused = windowsById[mru[0]];
-            const appId = scope === "app" && focused ? focused.app_id : "";
+            // Each bind press is its own process, so one sent just before Alt
+            // came up can arrive after the commit. Do not let it reopen us.
+            if (held && Date.now() - holdCommitAt < 60)
+                return;
+            const front = windowsById[mru[0]];
+            const appId = scope === "app" && front ? front.app_id : null;
             const list = listFor(appId);
             if (list.length === 0)
                 return;
@@ -152,21 +187,37 @@ ShellRoot {
             captureThumbs(list.map(w => w.id));
             outputName = list[0].output || "";
             // Start on the previous window so a quick tap toggles like Alt-Tab.
-            index = direction > 0 ? 1 % list.length : list.length - 1;
+            // With nothing focused, the front of the list is that window.
+            const frontFocused = activeId !== "" && list[0].id === activeId;
+            if (direction > 0)
+                index = frontFocused ? 1 % list.length : 0;
+            else
+                index = list.length - 1;
             open = true;
             return;
         }
+
+        if (scope !== "")
+            hold = held;
 
         // Already open with the other scope: narrow to the selected window's
         // app, or widen back to everything, keeping the selection.
         const selected = entries[index];
         const wantApp = scope === "app";
-        if (scope !== "" && wantApp !== (appScope !== "") && selected) {
-            appScope = wantApp ? selected.app_id : "";
-            entries = listFor(appScope);
-            index = Math.max(0, entries.findIndex(w => w.id === selected.id));
+        if (scope !== "" && wantApp !== (appScope !== null) && selected) {
+            const newScope = wantApp ? selected.app_id : null;
+            const list = listFor(newScope);
+            if (list.length > 0) {
+                appScope = newScope;
+                entries = list;
+                index = Math.max(0, list.findIndex(w => w.id === selected.id));
+            }
         }
         const n = entries.length;
+        if (n === 0) {
+            cancel();
+            return;
+        }
         index = (index + direction + n) % n;
     }
 
@@ -178,8 +229,10 @@ ShellRoot {
         if (!open)
             return;
         const target = entries[index];
+        if (hold)
+            holdCommitAt = Date.now();
         open = false;
-        if (target) {
+        if (target && windowsById[target.id]) {
             // Focus after the overlay is gone: closing an exclusive layer makes
             // the compositor restore the old focus, which would undo ours.
             focusTimer.targetId = target.id;
@@ -191,6 +244,8 @@ ShellRoot {
     // takes. Captures run in parallel and report each id as it lands; until
     // then a card shows the previous capture, or the icon.
     function captureThumbs(idList) {
+        if (thumbDir === "")
+            return;
         const ids = thumbQueue.slice();
         for (const id of idList) {
             if (/^[0-9a-f]+$/.test(id) && ids.indexOf(id) < 0)
@@ -207,9 +262,10 @@ ShellRoot {
             thumbTried[id] = true;
         thumbCapture.command = ["sh", "-c", `
             dir=$1; scale=$2; shift 2
-            mkdir -p "$dir" || exit 1
+            mkdir -p -m 700 "$dir" || exit 1
             for id in "$@"; do
-                ( grim -T "$id" -t jpeg -q 80 -s "$scale" "$dir/$id.tmp.jpg" 2>/dev/null \\
+                # The timeout keeps one stalled capture from blocking the rest.
+                ( timeout 3 grim -T "$id" -t jpeg -q 80 -s "$scale" "$dir/$id.tmp.jpg" 2>/dev/null \\
                     && mv -f "$dir/$id.tmp.jpg" "$dir/$id.jpg" && echo "$id" ) &
             done
             wait`, "sh", thumbDir, String(thumbScale)].concat(ids);
@@ -218,7 +274,7 @@ ShellRoot {
 
     function thumbFor(id) {
         const rev = thumbRevs[id];
-        return rev ? "file://" + thumbDir + "/" + id + ".jpg?" + rev : "";
+        return rev && thumbDir !== "" ? "file://" + thumbDir + "/" + id + ".jpg?" + rev : "";
     }
 
     function iconFor(appId) {
@@ -336,10 +392,50 @@ ShellRoot {
         Rectangle {
             id: box
 
-            readonly property int columns: Math.max(1, Math.min(root.entries.length, root.maxPerRow))
+            // Fit the grid to the screen: pick the column count that lets the
+            // cards stay largest, shrinking them down to minCardScale. Past
+            // that, the grid scrolls to keep the selected row in view.
+            readonly property real minCardScale: 0.45
+            readonly property real availWidth: (panel.screen ? panel.screen.width : 1920) * 0.94 - 24
+            readonly property real availHeight: (panel.screen ? panel.screen.height : 1080) * 0.9 - 24
+            readonly property var fit: {
+                const n = Math.max(1, root.entries.length);
+                const scaleFor = cols => Math.min(1,
+                    availWidth / (cols * root.cardWidth),
+                    availHeight / (Math.ceil(n / cols) * root.cardHeight));
+                let cols = Math.min(n, root.maxPerRow);
+                let scale = scaleFor(cols);
+                if (scale < 1) {
+                    for (let c = 1; c <= n; c++) {
+                        const sc = scaleFor(c);
+                        if (sc > scale + 0.001) {
+                            scale = sc;
+                            cols = c;
+                        }
+                    }
+                }
+                if (scale < minCardScale) {
+                    scale = minCardScale;
+                    cols = Math.max(1, Math.min(n, Math.floor(availWidth / (root.cardWidth * scale))));
+                }
+                return { columns: cols, scale: scale };
+            }
+            readonly property int columns: fit.columns
+            readonly property int cardW: Math.round(root.cardWidth * fit.scale)
+            readonly property int cardH: Math.round(root.cardHeight * fit.scale)
+            // The title band keeps its height; only the thumbnail shrinks.
+            readonly property int thumbH: cardH - (root.cardHeight - root.thumbHeight)
+            // Rows scrolled off the top when the grid is taller than the screen.
+            readonly property int visibleRows: Math.max(1, Math.floor(availHeight / cardH))
+            readonly property int rows: Math.ceil(Math.max(1, root.entries.length) / columns)
+            readonly property int firstRow: {
+                const row = Math.floor(root.index / columns);
+                return Math.max(0, Math.min(row - Math.floor(visibleRows / 2), rows - visibleRows));
+            }
 
-            width: columns * root.cardWidth + 24
-            height: flow.height + 24
+            width: columns * cardW + 24
+            height: Math.min(rows, visibleRows) * cardH + 24
+            clip: rows > visibleRows
             radius: 18
             color: root.surfaceColor
             border.width: 1
@@ -376,7 +472,8 @@ ShellRoot {
             }
             Keys.onReleased: event => {
                 // With Shift held, xkb reports the Alt key as Meta.
-                if (event.key === Qt.Key_Alt || event.key === Qt.Key_Meta || event.key === Qt.Key_AltGr) {
+                // Only a held overlay confirms on release; `pick` stays open.
+                if (root.hold && (event.key === Qt.Key_Alt || event.key === Qt.Key_Meta || event.key === Qt.Key_AltGr)) {
                     root.commit();
                     event.accepted = true;
                 }
@@ -385,8 +482,8 @@ ShellRoot {
             Flow {
                 id: flow
                 x: 12
-                y: 12
-                width: box.columns * root.cardWidth
+                y: 12 - box.firstRow * box.cardH
+                width: box.columns * box.cardW
 
                 Repeater {
                     model: root.entries
@@ -398,8 +495,8 @@ ShellRoot {
                         required property int index
                         readonly property bool selected: index === root.index
 
-                        width: root.cardWidth
-                        height: root.cardHeight
+                        width: box.cardW
+                        height: box.cardH
                         radius: 12
                         color: selected ? Qt.alpha(root.accentColor, 0.18) : "transparent"
                         border.width: selected ? 2 : 0
@@ -410,7 +507,7 @@ ShellRoot {
                             x: 10
                             y: 10
                             width: parent.width - 20
-                            height: root.thumbHeight
+                            height: box.thumbH
 
                             Image {
                                 id: thumb
@@ -428,7 +525,7 @@ ShellRoot {
                             // Shown alone until a thumbnail exists, then as a badge.
                             IconImage {
                                 readonly property bool badge: thumb.status === Image.Ready
-                                implicitSize: badge ? 28 : root.iconSize
+                                implicitSize: Math.round((badge ? 28 : root.iconSize) * Math.max(0.7, box.fit.scale))
                                 x: badge ? thumbArea.width - width : (thumbArea.width - width) / 2
                                 y: badge ? thumbArea.height - height : (thumbArea.height - height) / 2
                                 source: root.iconFor(card.modelData.app_id)
@@ -446,7 +543,9 @@ ShellRoot {
                             wrapMode: Text.Wrap
                             maximumLineCount: 2
                             elide: Text.ElideRight
-                            font.pixelSize: 13
+                            font.pixelSize: box.fit.scale < 0.75 ? 11 : 13
+                            // Titles come from other programs; never parse them as markup.
+                            textFormat: Text.PlainText
                             color: card.selected ? root.textColor : root.dimTextColor
                             text: card.modelData.title || card.modelData.app_id
                         }
