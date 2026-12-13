@@ -87,3 +87,7 @@ Everything goes through `qs -p /path/to/tabriel ipc call switcher <function>`:
   `shell.qml`; change it to a theme you have installed.
 - **Nothing happens on Alt+Tab:** check tabriel is running with `qs list --all`. The
   `-p` in the binds is required when another Quickshell shell is running.
+
+## License
+
+[MIT](LICENSE)
