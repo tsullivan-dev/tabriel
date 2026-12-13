@@ -1,0 +1,466 @@
+//@ pragma IconTheme Papirus-Dark
+//@ pragma Env QML_IMPORT_PATH=/home/tsu/Projects/Personal/tabriel/qml
+
+// Alt-Tab style window switcher for the Umbriel compositor.
+//
+// Umbriel has no built-in switcher and does not expose focus history, so this
+// stays running, records most-recently-used order from `umbriel subscribe
+// windows`, and shows an overlay when asked over IPC:
+//
+//   qs -p <this dir> ipc call switcher next
+//   qs -p <this dir> ipc call switcher prev
+//
+// Releasing Alt (or Enter, or a click) focuses the selection; Escape cancels.
+
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import Quickshell.Wayland
+import Quickshell.Widgets
+
+ShellRoot {
+    id: root
+
+    // ---- appearance -------------------------------------------------------
+    readonly property color surfaceColor: "#f51b1b21"
+    readonly property color outlineColor: "#33ffffff"
+    readonly property color accentColor: "#b5c4ff"
+    readonly property color textColor: "#e4e1e9"
+    readonly property color dimTextColor: "#a09da8"
+    readonly property int cardWidth: 250
+    readonly property int cardHeight: 292
+    readonly property int thumbHeight: 230
+    readonly property int iconSize: 56
+    readonly property int maxPerRow: 6
+    // grim scale factor for thumbnails, relative to the window's logical size.
+    readonly property real thumbScale: 0.3
+
+    // ---- state ------------------------------------------------------------
+    property var windowsById: ({})  // latest snapshot, id -> window object
+    property var mru: []            // window ids, most recently active first
+    property var entries: []        // window objects shown; frozen while open
+    property int index: 0
+    property bool open: false
+    // Window thumbnails: JPEGs captured by grim into thumbDir. thumbRevs maps a
+    // window id to a counter that changes whenever its file is rewritten.
+    readonly property string thumbDir: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/tabriel"
+    property var thumbRevs: ({})
+    property int thumbSerial: 0
+    property var thumbQueue: []      // ids waiting for the running capture to end
+    property var thumbTried: ({})    // ids we have attempted at least once
+    property string lastActiveId: ""
+    property string appScope: ""   // app id the open list is limited to, or ""
+    property bool hold: false       // opened by a held Alt: releasing it commits
+    // Optional native helper (see plugin/). Without it a quick tap can leave
+    // the overlay open, because Alt may be released before we get the keyboard.
+    property var modifierState: null
+
+    Component.onCompleted: {
+        try {
+            modifierState = Qt.createQmlObject("import SwitcherKeys; ModifierState {}", root);
+        } catch (e) {
+            console.warn("SwitcherKeys plugin not loaded; build plugin/ to fix quick taps:", e);
+        }
+    }
+
+    // Commit if Alt is no longer down. Only meaningful once the overlay has
+    // keyboard focus; before that the modifier state we can read is stale.
+    function checkAlt() {
+        if (open && hold && modifierState && box.activeFocus && !modifierState.altHeld())
+            commit();
+    }
+    property string outputName: ""  // output to show the overlay on
+
+    function ingest(line) {
+        let msg;
+        try {
+            msg = JSON.parse(line);
+        } catch (e) {
+            return;
+        }
+        if (!msg || msg.event !== "windows" || !Array.isArray(msg.data))
+            return;
+
+        const byId = {};
+        let activeId = "";
+        for (const w of msg.data) {
+            byId[w.id] = w;
+            // `focused` is per-workspace; only `active` is the one real focus.
+            if (w.active)
+                activeId = w.id;
+        }
+
+        const known = {};
+        const next = [];
+        for (const id of mru) {
+            if (byId[id]) {
+                next.push(id);
+                known[id] = true;
+            }
+        }
+        for (const w of msg.data) {
+            if (!known[w.id])
+                next.push(w.id);
+        }
+        // Nothing is active while the overlay holds the keyboard; keep order.
+        if (activeId !== "" && next[0] !== activeId) {
+            next.splice(next.indexOf(activeId), 1);
+            next.unshift(activeId);
+        }
+
+        windowsById = byId;
+        mru = next;
+
+        // Keep thumbnails warm so the overlay never opens on bare icons: grab
+        // a window as it loses focus (its last-seen state), and any window not
+        // captured yet shortly after it appears.
+        if (activeId !== "" && activeId !== lastActiveId) {
+            if (lastActiveId !== "" && byId[lastActiveId])
+                captureThumbs([lastActiveId]);
+            lastActiveId = activeId;
+        }
+        for (const id of next) {
+            if (!thumbTried[id]) {
+                newWindowCapture.start();
+                break;
+            }
+        }
+    }
+
+    // Windows in MRU order; with appId set, only that application's.
+    function listFor(appId) {
+        const list = [];
+        for (const id of mru) {
+            const w = windowsById[id];
+            if (w && (appId === "" || w.app_id === appId))
+                list.push(w);
+        }
+        return list;
+    }
+
+    // scope: "all", or "app" for only the focused application's windows.
+    function step(direction, held, scope) {
+        if (!open) {
+            const focused = windowsById[mru[0]];
+            const appId = scope === "app" && focused ? focused.app_id : "";
+            const list = listFor(appId);
+            if (list.length === 0)
+                return;
+            hold = held;
+            entries = list;
+            appScope = appId;
+            captureThumbs(list.map(w => w.id));
+            outputName = list[0].output || "";
+            // Start on the previous window so a quick tap toggles like Alt-Tab.
+            index = direction > 0 ? 1 % list.length : list.length - 1;
+            open = true;
+            return;
+        }
+
+        // Already open with the other scope: narrow to the selected window's
+        // app, or widen back to everything, keeping the selection.
+        const selected = entries[index];
+        const wantApp = scope === "app";
+        if (scope !== "" && wantApp !== (appScope !== "") && selected) {
+            appScope = wantApp ? selected.app_id : "";
+            entries = listFor(appScope);
+            index = Math.max(0, entries.findIndex(w => w.id === selected.id));
+        }
+        const n = entries.length;
+        index = (index + direction + n) % n;
+    }
+
+    function cancel() {
+        open = false;
+    }
+
+    function commit() {
+        if (!open)
+            return;
+        const target = entries[index];
+        open = false;
+        if (target) {
+            // Focus after the overlay is gone: closing an exclusive layer makes
+            // the compositor restore the old focus, which would undo ours.
+            focusTimer.targetId = target.id;
+            focusTimer.restart();
+        }
+    }
+
+    // Umbriel's window ids are the ext-foreign-toplevel identifiers grim -T
+    // takes. Captures run in parallel and report each id as it lands; until
+    // then a card shows the previous capture, or the icon.
+    function captureThumbs(idList) {
+        const ids = thumbQueue.slice();
+        for (const id of idList) {
+            if (/^[0-9a-f]+$/.test(id) && ids.indexOf(id) < 0)
+                ids.push(id);
+        }
+        if (thumbCapture.running) {
+            thumbQueue = ids;
+            return;
+        }
+        thumbQueue = [];
+        if (ids.length === 0)
+            return;
+        for (const id of ids)
+            thumbTried[id] = true;
+        thumbCapture.command = ["sh", "-c", `
+            dir=$1; scale=$2; shift 2
+            mkdir -p "$dir" || exit 1
+            for id in "$@"; do
+                ( grim -T "$id" -t jpeg -q 80 -s "$scale" "$dir/$id.tmp.jpg" 2>/dev/null \\
+                    && mv -f "$dir/$id.tmp.jpg" "$dir/$id.jpg" && echo "$id" ) &
+            done
+            wait`, "sh", thumbDir, String(thumbScale)].concat(ids);
+        thumbCapture.running = true;
+    }
+
+    function thumbFor(id) {
+        const rev = thumbRevs[id];
+        return rev ? "file://" + thumbDir + "/" + id + ".jpg?" + rev : "";
+    }
+
+    function iconFor(appId) {
+        const entry = DesktopEntries.heuristicLookup(appId);
+        const name = entry && entry.icon ? entry.icon : (appId || "").toLowerCase();
+        return Quickshell.iconPath(name, "application-x-executable");
+    }
+
+    Timer {
+        id: altCheck
+        interval: 20
+        onTriggered: root.checkAlt()
+    }
+
+    Timer {
+        id: focusTimer
+        property string targetId: ""
+        interval: 30
+        onTriggered: Quickshell.execDetached(["umbriel", "msg", "window-focus", targetId])
+    }
+
+    // ---- compositor event stream -----------------------------------------
+    Process {
+        id: subscription
+        command: ["umbriel", "subscribe", "windows"]
+        running: true
+        stdout: SplitParser {
+            onRead: line => root.ingest(line)
+        }
+        onExited: resubscribe.start()
+    }
+
+    Timer {
+        id: newWindowCapture
+        interval: 400
+        onTriggered: root.captureThumbs(root.mru.filter(id => !root.thumbTried[id]))
+    }
+
+    Process {
+        id: thumbCapture
+        onExited: if (root.thumbQueue.length > 0) root.captureThumbs([])
+        stdout: SplitParser {
+            onRead: id => {
+                const revs = Object.assign({}, root.thumbRevs);
+                revs[id.trim()] = ++root.thumbSerial;
+                root.thumbRevs = revs;
+            }
+        }
+    }
+
+    Timer {
+        id: resubscribe
+        interval: 1000
+        onTriggered: subscription.running = true
+    }
+
+    // ---- control ----------------------------------------------------------
+    IpcHandler {
+        target: "switcher"
+
+        // For Alt+Tab binds: releasing Alt commits.
+        function next(): void { root.step(1, true, "all"); }
+        function prev(): void { root.step(-1, true, "all"); }
+        // Same, limited to the focused application's windows (Alt+`).
+        function nextApp(): void { root.step(1, true, "app"); }
+        function prevApp(): void { root.step(-1, true, "app"); }
+        // Bind as the `release` action of the same chords. The compositor
+        // consumes the Tab release, so this is how we hear about it.
+        function tabUp(): void { altCheck.restart(); }
+        // Stays open until Enter, a click or Escape.
+        function pick(): void { root.step(1, false, "all"); }
+        function alt(): string {
+            return root.modifierState ? String(root.modifierState.altHeld()) : "no plugin";
+        }
+        function commit(): void { root.commit(); }
+        function close(): void { root.cancel(); }
+        function icon(appId: string): string {
+            const entry = DesktopEntries.heuristicLookup(appId);
+            return (entry ? entry.id + " icon=" + entry.icon : "no entry") + " -> " + root.iconFor(appId);
+        }
+        function state(): string {
+            return JSON.stringify({
+                open: root.open,
+                index: root.index,
+                mru: root.mru.map(id => {
+                    const w = root.windowsById[id];
+                    return w ? w.app_id + " | " + w.title : id;
+                })
+            });
+        }
+    }
+
+    // ---- overlay ----------------------------------------------------------
+    PanelWindow {
+        id: panel
+
+        visible: root.open
+        color: "transparent"
+        exclusionMode: ExclusionMode.Ignore
+        screen: {
+            for (const s of Quickshell.screens) {
+                if (s.name === root.outputName)
+                    return s;
+            }
+            return Quickshell.screens[0];
+        }
+
+        WlrLayershell.layer: WlrLayer.Overlay
+        WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
+        WlrLayershell.namespace: "tabriel"
+
+        implicitWidth: box.width
+        implicitHeight: box.height
+
+        Rectangle {
+            id: box
+
+            readonly property int columns: Math.max(1, Math.min(root.entries.length, root.maxPerRow))
+
+            width: columns * root.cardWidth + 24
+            height: flow.height + 24
+            radius: 18
+            color: root.surfaceColor
+            border.width: 1
+            border.color: root.outlineColor
+
+            focus: true
+            onActiveFocusChanged: if (activeFocus) altCheck.restart()
+            Keys.onPressed: event => {
+                switch (event.key) {
+                case Qt.Key_Tab:
+                    root.step(event.modifiers & Qt.ShiftModifier ? -1 : 1, root.hold, "");
+                    break;
+                case Qt.Key_Backtab:
+                case Qt.Key_Left:
+                case Qt.Key_Up:
+                    root.step(-1, root.hold, "");
+                    break;
+                case Qt.Key_Right:
+                case Qt.Key_Down:
+                    root.step(1, root.hold, "");
+                    break;
+                case Qt.Key_Return:
+                case Qt.Key_Enter:
+                case Qt.Key_Space:
+                    root.commit();
+                    break;
+                case Qt.Key_Escape:
+                    root.cancel();
+                    break;
+                default:
+                    return;
+                }
+                event.accepted = true;
+            }
+            Keys.onReleased: event => {
+                // With Shift held, xkb reports the Alt key as Meta.
+                if (event.key === Qt.Key_Alt || event.key === Qt.Key_Meta || event.key === Qt.Key_AltGr) {
+                    root.commit();
+                    event.accepted = true;
+                }
+            }
+
+            Flow {
+                id: flow
+                x: 12
+                y: 12
+                width: box.columns * root.cardWidth
+
+                Repeater {
+                    model: root.entries
+
+                    Rectangle {
+                        id: card
+
+                        required property var modelData
+                        required property int index
+                        readonly property bool selected: index === root.index
+
+                        width: root.cardWidth
+                        height: root.cardHeight
+                        radius: 12
+                        color: selected ? Qt.alpha(root.accentColor, 0.18) : "transparent"
+                        border.width: selected ? 2 : 0
+                        border.color: root.accentColor
+
+                        Item {
+                            id: thumbArea
+                            x: 10
+                            y: 10
+                            width: parent.width - 20
+                            height: root.thumbHeight
+
+                            Image {
+                                id: thumb
+                                anchors.fill: parent
+                                fillMode: Image.PreserveAspectFit
+                                // Synchronous: the card is complete in its first
+                                // frame, and a refreshed capture swaps in one frame.
+                                asynchronous: false
+                                cache: false
+                                smooth: true
+                                mipmap: true
+                                source: root.thumbFor(card.modelData.id)
+                            }
+
+                            // Shown alone until a thumbnail exists, then as a badge.
+                            IconImage {
+                                readonly property bool badge: thumb.status === Image.Ready
+                                implicitSize: badge ? 28 : root.iconSize
+                                x: badge ? thumbArea.width - width : (thumbArea.width - width) / 2
+                                y: badge ? thumbArea.height - height : (thumbArea.height - height) / 2
+                                source: root.iconFor(card.modelData.app_id)
+                            }
+                        }
+
+                        Text {
+                            anchors.top: thumbArea.bottom
+                            anchors.topMargin: 8
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 10
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
+                            maximumLineCount: 2
+                            elide: Text.ElideRight
+                            font.pixelSize: 13
+                            color: card.selected ? root.textColor : root.dimTextColor
+                            text: card.modelData.title || card.modelData.app_id
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: {
+                                root.index = card.index;
+                                root.commit();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
