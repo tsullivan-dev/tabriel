@@ -8,6 +8,25 @@ standalone [Quickshell](https://quickshell.org) overlay that works with any shel
 none. It shows window thumbnails in most-recently-used order and can limit the list to
 the focused application.
 
+![Stepping through windows with Alt+Tab, then releasing Alt to switch](docs/switcher.gif)
+
+The key labels at the bottom of the recordings are not part of tabriel.
+
+## Features
+
+**One application's windows.** Alt+` lists only the focused application's windows.
+
+![Alt+` stepping through three terminal windows](docs/same-app.gif)
+
+**Close from the switcher.** Alt+Q closes the selected window and the list stays open.
+
+![Closing two windows with Alt+Q](docs/close.gif)
+
+**Quick tap.** Tap Alt+Tab to jump between the last two windows without the overlay
+appearing.
+
+![Toggling between two windows with quick taps](docs/quick-tap.gif)
+
 ## Requirements
 
 - Umbriel
